@@ -1,0 +1,530 @@
+#!/usr/bin/env -S python3 -u
+import argparse
+import json
+import select
+import socket
+import struct
+import sys
+
+
+def ip_quads(ipaddr):
+    """Turn IP address string into a list of integers"""
+    parts = str(ipaddr).split(".")
+    if len(parts) != 4:
+        raise ValueError("Invalid IP: %s" % ipaddr)
+    quads = []
+    for p in parts:
+        v = int(p)
+        if v < 0 or v > 255:
+            raise ValueError("Invalid octet: %s" % ipaddr)
+        quads.append(v)
+    return quads
+
+
+def ip_aton(ipaddr):
+    """Dotted-quad string to one 32-bit number (big-endian)."""
+    q = ip_quads(ipaddr)
+    return (q[0] << 24) | (q[1] << 16) | (q[2] << 8) | q[3]
+
+
+def ip_ntoa(val):
+    """One 32-bit number to a dotted-quad string."""
+    if val < 0 or val > 0xFFFFFFFF:
+        raise ValueError("Invalid IP value")
+    return "%d.%d.%d.%d" % (
+        (val >> 24) & 0xFF,
+        (val >> 16) & 0xFF,
+        (val >> 8) & 0xFF,
+        val & 0xFF,
+    )
+
+
+def netmask_to_prefix_len(netmask_str):
+    """How many leading 1s in the netmask (e.g. 255.255.255.0 -> 24)."""
+    n = ip_aton(netmask_str)
+    if n == 0:
+        return 0
+    # Has to be all 1s then all 0s - from slides
+    bit = 1 << 31
+    count = 0
+    while bit and (n & bit):
+        count += 1
+        bit >>= 1
+    while bit:
+        if n & bit:
+            raise ValueError("Invalid netmask: not contiguous ones")
+        bit >>= 1
+    return count
+
+
+def prefix_len_to_netmask(prefix_len):
+    """Prefix length (0-32) to netmask string (e.g. 24 -> 255.255.255.0)."""
+    if prefix_len < 0 or prefix_len > 32:
+        raise ValueError("Invalid prefix length")
+    if prefix_len == 0:
+        return "0.0.0.0"
+    n = (0xFFFFFFFF << (32 - prefix_len)) & 0xFFFFFFFF
+    return ip_ntoa(n)
+
+
+def network_matches(network_str, netmask_str, ip_str):
+    """True if the IP lies in the given network (for prefix match)."""
+    net = ip_aton(network_str) & ip_aton(netmask_str)
+    ip = ip_aton(ip_str)
+    mask = ip_aton(netmask_str)
+    return (ip & mask) == net
+
+
+def networks_adjacent(net1, mask1, net2, mask2):
+    """
+    Same prefix length and the two blocks are right next to each other so we can
+    merge them. E.g. 192.168.0.0/24 and 192.168.1.0/24 -> one /23. 192.168.0.0/24
+    and 192.168.2.0/24 are not adjacent (since there is a gap in the middle).
+    """
+    m1 = ip_aton(mask1)
+    m2 = ip_aton(mask2)
+    if m1 != m2:
+        return False
+    plen = netmask_to_prefix_len(ip_ntoa(m1))
+    if plen >= 32:
+        return False
+    base1 = ip_aton(net1) & m1
+    base2 = ip_aton(net2) & m2
+    block = 1 << (32 - plen)  # size of one prefix block at this length
+    return base2 == base1 + block or base1 == base2 + block
+
+
+def aggregate_pair(net1, mask1, net2, mask2):
+    """
+    If these two are adjacent, return the single merged (network, netmask) with
+    one shorter prefix. Otherwise None.
+    """
+    m = ip_aton(mask1)
+    plen = netmask_to_prefix_len(ip_ntoa(m))
+    if plen <= 0:
+        return None
+    base1 = ip_aton(net1) & m
+    base2 = ip_aton(net2) & m
+    block = 1 << (32 - plen)
+    if base2 == base1 + block:
+        new_base = base1
+    elif base1 == base2 + block:
+        new_base = base2
+    else:
+        return None
+    new_plen = plen - 1
+    new_mask = prefix_len_to_netmask(new_plen)
+    new_net = ip_ntoa(new_base & ip_aton(new_mask))
+    return (new_net, new_mask)
+
+
+# --- Comparing and choosing routes ---
+
+def route_key(r):
+    """One route = (network, netmask, peer)."""
+    return (r["network"], r["netmask"], r["peer"])
+
+
+def route_attrs_equal(r1, r2):
+    """Same localpref, selfOrigin, ASPath, origin — needed before we can aggregate two routes."""
+    return (
+        r1.get("localpref") == r2.get("localpref")
+        and r1.get("selfOrigin") == r2.get("selfOrigin")
+        and r1.get("ASPath") == r2.get("ASPath")
+        and r1.get("origin") == r2.get("origin")
+    )
+
+
+def origin_rank(origin):
+    """IGP best, then EGP, then UNK (for tie-breaking)."""
+    if origin == "IGP":
+        return 3
+    if origin == "EGP":
+        return 2
+    return 1
+
+
+def compare_routes(r1, r2):
+    """
+    Returns < 0 if r1 is better, > 0 if r2 is better, 0 if tie. Order: localpref
+    (higher wins), then selfOrigin (true wins), then shorter ASPath, then
+    origin (IGP > EGP > UNK), then lower peer IP.
+    """
+    if r1.get("localpref", 0) != r2.get("localpref", 0):
+        return r2.get("localpref", 0) - r1.get("localpref", 0)
+    if r1.get("selfOrigin") != r2.get("selfOrigin"):
+        return (0 if r1.get("selfOrigin") else 1) - (0 if r2.get("selfOrigin") else 1)
+    len1 = len(r1.get("ASPath", []))
+    len2 = len(r2.get("ASPath", []))
+    if len1 != len2:
+        return len1 - len2
+    o1 = origin_rank(r1.get("origin", "UNK"))
+    o2 = origin_rank(r2.get("origin", "UNK"))
+    if o1 != o2:
+        return o2 - o1
+    # Finally prefer lower peer IP
+    p1 = r1.get("peer", "")
+    p2 = r2.get("peer", "")
+    if p1 != p2:
+        return (ip_aton(p1) > ip_aton(p2)) - (ip_aton(p1) < ip_aton(p2))
+    return 0
+
+
+def prefix_length(netmask_str):
+    """Just the /length in bits (for longest-prefix match)."""
+    return netmask_to_prefix_len(netmask_str)
+
+
+
+def aggregate_routes(routes):
+    """
+    Merge routes that are (1) adjacent, (2) same next-hop, (3) same attributes.
+    E.g. two /24s from the same peer with same ASPath etc. become one /23.
+    """
+    if not routes:
+        return []
+    # Group by peer first so we only try to merge within the same neighbor
+    by_peer = {}
+    for r in routes:
+        p = r["peer"]
+        if p not in by_peer:
+            by_peer[p] = []
+        by_peer[p].append(dict(r))
+
+    out = []
+    for peer, peer_routes in by_peer.items():
+        # Within that peer, group by attributes so we only merge “same” routes
+        groups = []
+        for r in peer_routes:
+            key = (
+                r.get("localpref"),
+                r.get("selfOrigin"),
+                tuple(r.get("ASPath", [])),
+                r.get("origin"),
+            )
+            found = False
+            for g in groups:
+                if g[0] == key:
+                    g[1].append(r)
+                    found = True
+                    break
+            if not found:
+                groups.append((key, [r]))
+
+        for _, group in groups:
+            # Sort by network so adjacent blocks sit next to each other
+            current = sorted(
+                list(group),
+                key=lambda r: (ip_aton(r["network"]) & ip_aton(r["netmask"]), r["netmask"]),
+            )
+            changed = True
+            while changed:
+                changed = False
+                next_list = []
+                used = [False] * len(current)
+                for i in range(len(current)):
+                    if used[i]:
+                        continue
+                    r1 = current[i]
+                    merged = None
+                    for j in range(i + 1, len(current)):
+                        if used[j]:
+                            continue
+                        r2 = current[j]
+                        agg = aggregate_pair(
+                            r1["network"], r1["netmask"],
+                            r2["network"], r2["netmask"],
+                        )
+                        if agg is not None and route_attrs_equal(r1, r2):
+                            merged = {
+                                "network": agg[0],
+                                "netmask": agg[1],
+                                "peer": r1["peer"],
+                                "localpref": r1.get("localpref"),
+                                "ASPath": r1.get("ASPath", []),
+                                "selfOrigin": r1.get("selfOrigin"),
+                                "origin": r1.get("origin"),
+                            }
+                            used[i] = True
+                            used[j] = True
+                            next_list.append(merged)
+                            changed = True
+                            break
+                    if not merged:
+                        next_list.append(r1)
+                        used[i] = True
+                current = next_list
+            out.extend(current)
+    return out
+
+
+
+class Router:
+    def __init__(self, asn, connections):
+        self.asn = asn
+        self.relations = {}   # neighbor
+        self.sockets = {}
+        self.ports = {}
+        self.our_ip = {}      # our address on each link (…1; neighbor is …2)
+
+        for spec in connections:
+            part = spec.split("-")
+            if len(part) < 3:
+                continue
+            port = part[0]
+            neighbor_ip = part[1]
+            relation = part[2]
+            self.sockets[neighbor_ip] = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.sockets[neighbor_ip].bind(("127.0.0.1", 0))
+            self.ports[neighbor_ip] = int(port)
+            self.relations[neighbor_ip] = relation
+            self.our_ip[neighbor_ip] = self._our_addr(neighbor_ip)
+            self._send_raw(neighbor_ip, {
+                "src": self.our_ip[neighbor_ip],
+                "dst": neighbor_ip,
+                "type": "handshake",
+                "msg": {},
+            })
+
+        self.cache = []        # routes we use for forwarding
+        self.route_log = []    # full history (add/withdraw) so we can rebuild for dump
+
+    def _our_addr(self, neighbor_ip):
+        """We use …1 on the link, neighbor uses …2."""
+        q = ip_quads(neighbor_ip)
+        q[3] = 1
+        return "%d.%d.%d.%d" % (q[0], q[1], q[2], q[3])
+
+    def _send_raw(self, neighbor_ip, obj):
+        self.sockets[neighbor_ip].sendto(
+            json.dumps(obj).encode("utf-8"),
+            ("127.0.0.1", self.ports[neighbor_ip]),
+        )
+
+    def _drain_socket(self, peer_ip):
+        """Read everything waiting on this peer’s socket so we process in order (e.g. withdraw before dump)."""
+        sock = self.sockets.get(peer_ip)
+        if not sock:
+            return
+        sock.setblocking(False)
+        try:
+            while True:
+                try:
+                    buf, _ = sock.recvfrom(65535)
+                except BlockingIOError:
+                    break
+                if not buf:
+                    break
+                self._dispatch(peer_ip, buf.decode("utf-8"))
+        finally:
+            sock.setblocking(True)
+
+    def _neighbors_to_propagate_update(self, from_src):
+        """Who do we tell? Customer -> everyone else; peer/provider -> only our customers."""
+        rel_src = self.relations.get(from_src, "")
+        if rel_src == "cust":
+            return [n for n in self.sockets if n != from_src]
+        return [n for n in self.sockets if self.relations.get(n) == "cust"]
+
+    def _neighbors_to_propagate_withdraw(self, from_src):
+        return self._neighbors_to_propagate_update(from_src)
+
+    def _handle_update(self, src, msg):
+        m = msg.get("msg", {})
+        network = m.get("network")
+        netmask = m.get("netmask")
+        if not network or not netmask:
+            return
+        entry = {
+            "network": network,
+            "netmask": netmask,
+            "peer": src,
+            "localpref": m.get("localpref"),
+            "ASPath": list(m.get("ASPath", [])),
+            "selfOrigin": m.get("selfOrigin"),
+            "origin": m.get("origin", "UNK"),
+        }
+        # Replace any previous announcement for this net from this peer
+        self.cache = [
+            r for r in self.cache
+            if not (r["network"] == network and r["netmask"] == netmask and r["peer"] == src)
+        ]
+        self.cache.append(entry)
+        self.route_log.append(("add", dict(entry)))
+
+        for neighbor in self._neighbors_to_propagate_update(src):
+            self._send_raw(neighbor, {
+                "src": self.our_ip[neighbor],
+                "dst": neighbor,
+                "type": "update",
+                "msg": {
+                    "network": network,
+                    "netmask": netmask,
+                    "ASPath": [self.asn] + entry["ASPath"],
+                },
+            })
+
+    def _handle_withdraw(self, src, msg):
+        m = msg.get("msg", [])
+        if not isinstance(m, list):
+            return
+        to_remove = set()
+        withdraw_list = []
+        for rec in m:
+            net = rec.get("network")
+            mask = rec.get("netmask")
+            if net is not None and mask is not None:
+                net, mask = str(net).strip(), str(mask).strip()
+                to_remove.add((net, mask, src))
+                withdraw_list.append((net, mask))
+        self.cache = [
+            r for r in self.cache
+            if (str(r["network"]).strip(), str(r["netmask"]).strip(), r["peer"]) not in to_remove
+        ]
+        self.route_log.append(("withdraw", src, withdraw_list))
+
+        for neighbor in self._neighbors_to_propagate_withdraw(src):
+            self._send_raw(neighbor, {
+                "src": self.our_ip[neighbor],
+                "dst": neighbor,
+                "type": "withdraw",
+                "msg": m,
+            })
+
+    def _best_route_for_ip(self, dst_ip):
+        """Pick the best route we have for this destination (longest prefix, then tie-breaks)."""
+        candidates = [
+            r for r in self.cache
+            if network_matches(r["network"], r["netmask"], dst_ip)
+        ]
+        if not candidates:
+            return None
+        best = candidates[0]
+        best_plen = prefix_length(best["netmask"])
+        for r in candidates[1:]:
+            plen = prefix_length(r["netmask"])
+            if plen > best_plen:
+                best = r
+                best_plen = plen
+            elif plen == best_plen and compare_routes(r, best) < 0:
+                best = r
+        return best
+
+    def _data_forward_legal(self, from_peer_ip, route):
+        """We only forward if at least one side is a customer (no free peer–peer or provider–provider)."""
+        src_rel = self.relations.get(from_peer_ip)
+        dst_rel = self.relations.get(route["peer"])
+        if src_rel == "cust" or dst_rel == "cust":
+            return True
+        return False
+
+    def _handle_data(self, from_peer_ip, msg):
+        dst = msg.get("dst")
+        src = msg.get("src")
+        if not dst:
+            return
+        route = self._best_route_for_ip(dst)
+        our_ip = self.our_ip.get(from_peer_ip)
+        if not our_ip:
+            return
+        if route is None:
+            self._send_raw(from_peer_ip, {"src": our_ip, "dst": src, "type": "no route", "msg": {}})
+            return
+        if not self._data_forward_legal(from_peer_ip, route):
+            self._send_raw(from_peer_ip, {"src": our_ip, "dst": src, "type": "no route", "msg": {}})
+            return
+        next_hop = route["peer"]
+        self._send_raw(next_hop, msg)
+
+    def _handle_dump(self, src, msg):
+        # Drain this peer's socket so we process any earlier message
+        self._drain_socket(src)
+        # Rebuild current route set from log, then aggregate
+        current = {}
+        for item in self.route_log:
+            if item[0] == "add":
+                _, entry = item
+                key = (entry["network"], entry["netmask"], entry["peer"])
+                current[key] = entry
+            else:
+                _, from_src, withdraw_list = item
+                for (net, mask) in withdraw_list:
+                    current.pop((net, mask, from_src), None)
+        table = list(current.values())
+        table = aggregate_routes(table)
+        response = [
+            {
+                "network": r["network"],
+                "netmask": r["netmask"],
+                "peer": r["peer"],
+                "localpref": r.get("localpref"),
+                "ASPath": r.get("ASPath", []),
+                "selfOrigin": r.get("selfOrigin"),
+                "origin": r.get("origin", "UNK"),
+            }
+            for r in table
+        ]
+        self._send_raw(src, {
+            "src": self.our_ip[src],
+            "dst": src,
+            "type": "table",
+            "msg": response,
+        })
+
+    def _dispatch(self, src, data):
+        """Parse the message and call the right handler (replaces the starter’s print)."""
+        try:
+            obj = json.loads(data)
+        except json.JSONDecodeError:
+            return
+        msg_type = obj.get("type")
+        if msg_type == "update":
+            self._handle_update(src, obj)
+        elif msg_type == "data":
+            self._handle_data(src, obj)
+        elif msg_type == "dump":
+            self._handle_dump(src, obj)
+        elif msg_type == "withdraw":
+            self._handle_withdraw(src, obj)
+
+    def run(self):
+        """Main loop: wait for input on any socket, drain it, handle each message."""
+        while True:
+            rlist = list(self.sockets.values())
+            if not rlist:
+                break
+            ready, _, _ = select.select(rlist, [], [], 0.1)
+            for sock in ready:
+                src = None
+                for ip, s in self.sockets.items():
+                    if s is sock:
+                        src = ip
+                        break
+                if src is None:
+                    continue
+                # Read everything on this socket so we see messages in the right order
+                sock.setblocking(False)
+                try:
+                    while True:
+                        try:
+                            buf, _ = sock.recvfrom(65535)
+                        except BlockingIOError:
+                            break
+                        if not buf:
+                            break
+                        self._dispatch(src, buf.decode("utf-8"))
+                finally:
+                    sock.setblocking(True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="BGP Router")
+    parser.add_argument("asn", type=int, help="AS number")
+    parser.add_argument("connections", nargs="+", help="port-ip-relation ...")
+    args = parser.parse_args()
+    router = Router(args.asn, args.connections)
+    router.run()
+
+
+if __name__ == "__main__":
+    main()
